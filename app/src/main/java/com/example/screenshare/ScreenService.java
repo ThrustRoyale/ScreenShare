@@ -1,6 +1,5 @@
 package com.example.screenshare;
 
-import android.annotation.SuppressLint;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -22,7 +21,7 @@ import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
 import android.util.DisplayMetrics;
-import android.view.WindowManager;
+import android.view.Display;
 
 import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
@@ -36,6 +35,7 @@ import java.nio.charset.StandardCharsets;
 /**
  * Captures the screen (MediaProjection) and serves it as an MJPEG stream over HTTP.
  * Open http://PHONE_IP:8080 in any browser on the same network.
+ * The stream follows the phone's rotation: portrait phone = portrait picture, landscape = landscape.
  */
 public class ScreenService extends Service {
     public static final String ACTION_START = "start";
@@ -44,21 +44,72 @@ public class ScreenService extends Service {
     public static volatile boolean running = false;
 
     private static final String CHANNEL = "screenshare";
-    private static final int TARGET_WIDTH = 720;   // lower = faster
-    private static final int JPEG_QUALITY = 60;    // lower = faster
-    private static final long MIN_FRAME_MS = 66;   // ~15 fps max
+    private static final int TARGET_SHORT_SIDE = 720;  // lower = faster
+    private static final int JPEG_QUALITY = 60;        // lower = faster
+    private static final long MIN_FRAME_MS = 66;       // ~15 fps max
+
+    private static final String PAGE =
+            "<!doctype html><html><head><meta charset=utf-8><title>Phone Screen</title>"
+            + "<meta name=viewport content='width=device-width,initial-scale=1'>"
+            + "<style>"
+            + "html,body{margin:0;height:100%;background:#000;overflow:hidden}"
+            + "img{width:100vw;height:100vh;display:block;object-fit:contain}"
+            + "body.fill img{object-fit:cover}"
+            + "body.stretch img{object-fit:fill}"
+            + "#bar{position:fixed;top:12px;left:50%;transform:translateX(-50%);display:flex;gap:6px;"
+            + "padding:6px;background:rgba(30,30,30,.85);border-radius:10px;transition:opacity .3s;font:14px system-ui}"
+            + "#bar.hide{opacity:0;pointer-events:none}"
+            + "#bar button{border:0;border-radius:6px;padding:6px 14px;background:#444;color:#fff;cursor:pointer}"
+            + "#bar button.on{background:#2f7bff}"
+            + "</style></head><body>"
+            + "<img id=v src='/stream' alt='Connecting...'>"
+            + "<div id=bar>"
+            + "<button data-m=fit>Fit</button><button data-m=fill>Fill</button>"
+            + "<button data-m=stretch>Stretch</button><button id=fs>Fullscreen</button></div>"
+            + "<script>"
+            + "var b=document.body,bar=document.getElementById('bar'),t;"
+            + "function set(m){b.className=(m==='fit')?'':m;"
+            + "[].forEach.call(bar.querySelectorAll('[data-m]'),function(x){x.className=(x.dataset.m===m)?'on':''});"
+            + "try{localStorage.setItem('mode',m)}catch(e){}}"
+            + "var m='fit';try{m=localStorage.getItem('mode')||'fit'}catch(e){}"
+            + "set(m);"
+            + "bar.onclick=function(e){var d=e.target.dataset.m;if(d)set(d)};"
+            + "document.getElementById('fs').onclick=function(){"
+            + "if(document.fullscreenElement){document.exitFullscreen()}else{document.documentElement.requestFullscreen()}};"
+            + "function show(){bar.className='';clearTimeout(t);t=setTimeout(function(){bar.className='hide'},3000)}"
+            + "document.onmousemove=show;document.ontouchstart=show;show();"
+            + "</script></body></html>";
 
     private MediaProjection projection;
     private VirtualDisplay display;
     private ImageReader reader;
     private HandlerThread thread;
+    private Handler handler;
+    private DisplayManager displayManager;
     private ServerSocket server;
+    private int curW, curH;
 
     private final Object lock = new Object();
     private byte[] frame;
     private long frameId = 0;
     private volatile int clients = 0;
     private long lastEncode = 0;
+
+    private final DisplayManager.DisplayListener displayListener = new DisplayManager.DisplayListener() {
+        @Override
+        public void onDisplayAdded(int id) {
+        }
+
+        @Override
+        public void onDisplayRemoved(int id) {
+        }
+
+        @Override
+        public void onDisplayChanged(int id) {
+            Handler h = handler;
+            if (id == Display.DEFAULT_DISPLAY && h != null) h.post(ScreenService.this::resizeIfNeeded);
+        }
+    };
 
     @Override
     public IBinder onBind(Intent intent) {
@@ -93,9 +144,9 @@ public class ScreenService extends Service {
             }
         }, null);
 
+        running = true;
         startCapture();
         startServer();
-        running = true;
         return START_NOT_STICKY;
     }
 
@@ -124,28 +175,28 @@ public class ScreenService extends Service {
         }
     }
 
-    @SuppressWarnings("deprecation")
-    private void startCapture() {
+    /** Returns {width, height, dpi} for the current screen orientation, scaled down for streaming. */
+    private int[] computeSize() {
         DisplayMetrics dm = new DisplayMetrics();
-        ((WindowManager) getSystemService(Context.WINDOW_SERVICE)).getDefaultDisplay().getRealMetrics(dm);
-        float scale = Math.min(1f, (float) TARGET_WIDTH / Math.min(dm.widthPixels, dm.heightPixels));
-        final int w = Math.max(2, (int) (dm.widthPixels * scale) / 2 * 2);
-        final int h = Math.max(2, (int) (dm.heightPixels * scale) / 2 * 2);
+        Display d = displayManager.getDisplay(Display.DEFAULT_DISPLAY);
+        d.getRealMetrics(dm);
+        float scale = Math.min(1f, (float) TARGET_SHORT_SIDE / Math.min(dm.widthPixels, dm.heightPixels));
+        int w = Math.max(2, (int) (dm.widthPixels * scale) / 2 * 2);
+        int h = Math.max(2, (int) (dm.heightPixels * scale) / 2 * 2);
+        return new int[]{w, h, dm.densityDpi};
+    }
 
-        thread = new HandlerThread("capture");
-        thread.start();
-        Handler handler = new Handler(thread.getLooper());
-
-        reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2);
-        reader.setOnImageAvailableListener(r -> {
+    private ImageReader newReader(int w, int h) {
+        ImageReader r = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2);
+        r.setOnImageAvailableListener(ir -> {
             Image img = null;
             try {
-                img = r.acquireLatestImage();
+                img = ir.acquireLatestImage();
                 if (img == null) return;
                 long now = System.currentTimeMillis();
                 if (clients <= 0 || now - lastEncode < MIN_FRAME_MS) return;
                 lastEncode = now;
-                byte[] jpg = toJpeg(img, w, h);
+                byte[] jpg = toJpeg(img, ir.getWidth(), ir.getHeight());
                 synchronized (lock) {
                     frame = jpg;
                     frameId++;
@@ -156,9 +207,40 @@ public class ScreenService extends Service {
                 if (img != null) img.close();
             }
         }, handler);
+        return r;
+    }
 
-        display = projection.createVirtualDisplay("ScreenShare", w, h, dm.densityDpi,
+    private void startCapture() {
+        displayManager = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
+        thread = new HandlerThread("capture");
+        thread.start();
+        handler = new Handler(thread.getLooper());
+
+        int[] s = computeSize();
+        curW = s[0];
+        curH = s[1];
+        reader = newReader(curW, curH);
+        display = projection.createVirtualDisplay("ScreenShare", curW, curH, s[2],
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader.getSurface(), null, handler);
+        displayManager.registerDisplayListener(displayListener, handler);
+    }
+
+    /** Called when the phone rotates: switch the capture size so portrait stays portrait and landscape stays landscape. */
+    private void resizeIfNeeded() {
+        try {
+            if (!running || display == null) return;
+            int[] s = computeSize();
+            if (s[0] == curW && s[1] == curH) return;
+            ImageReader old = reader;
+            ImageReader nr = newReader(s[0], s[1]);
+            display.resize(s[0], s[1], s[2]);
+            display.setSurface(nr.getSurface());
+            reader = nr;
+            curW = s[0];
+            curH = s[1];
+            if (old != null) old.close();
+        } catch (Exception ignored) {
+        }
     }
 
     private static byte[] toJpeg(Image img, int w, int h) {
@@ -201,12 +283,7 @@ public class ScreenService extends Service {
             if (line != null && line.startsWith("GET /stream")) {
                 stream(out);
             } else {
-                String html = "<!doctype html><html><head><meta charset=utf-8><title>Phone Screen</title>"
-                        + "<meta name=viewport content='width=device-width,initial-scale=1'>"
-                        + "<style>html,body{margin:0;height:100%;background:#111;display:flex;align-items:center;justify-content:center}"
-                        + "img{max-height:100vh;max-width:100vw;object-fit:contain}</style></head>"
-                        + "<body><img src='/stream' alt='Connecting...'></body></html>";
-                byte[] body = html.getBytes(StandardCharsets.UTF_8);
+                byte[] body = PAGE.getBytes(StandardCharsets.UTF_8);
                 out.write(("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: "
                         + body.length + "\r\nConnection: close\r\n\r\n").getBytes());
                 out.write(body);
@@ -250,6 +327,10 @@ public class ScreenService extends Service {
     private void shutdown() {
         running = false;
         try {
+            if (displayManager != null) displayManager.unregisterDisplayListener(displayListener);
+        } catch (Exception ignored) {
+        }
+        try {
             if (server != null) server.close();
         } catch (Exception ignored) {
         }
@@ -265,6 +346,7 @@ public class ScreenService extends Service {
         display = null;
         reader = null;
         projection = null;
+        handler = null;
         synchronized (lock) {
             lock.notifyAll();
         }
@@ -275,5 +357,5 @@ public class ScreenService extends Service {
         shutdown();
         super.onDestroy();
     }
-                  }
-          
+                                                       }
+            
