@@ -35,10 +35,9 @@ jobs:
           name: ScreenShare-apk
           path: ScreenShare.apk
 
-      - name: Publish as a Release (easy download on your phone)
+      - name: Publish as a Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
           name: Latest APK
           files: ScreenShare.apk
-          
